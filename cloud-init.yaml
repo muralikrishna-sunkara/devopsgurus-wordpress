@@ -1,0 +1,405 @@
+#cloud-config
+package_update: true
+package_upgrade: true
+
+packages:
+  - nginx
+  - mariadb-server
+  - php8.1-fpm
+  - php8.1-mysql
+  - php8.1-curl
+  - php8.1-gd
+  - php8.1-mbstring
+  - php8.1-xml
+  - php8.1-xmlrpc
+  - php8.1-soap
+  - php8.1-intl
+  - php8.1-zip
+  - php8.1-cli
+  - php8.1-bcmath
+  - php8.1-imagick
+  - certbot
+  - python3-certbot-nginx
+  - ufw
+  - fail2ban
+  - unattended-upgrades
+  - curl
+  - wget
+  - git
+
+write_files:
+  - path: /root/setup-wordpress.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -e
+
+      DOMAIN="${domain}"
+      DB_NAME="${db_name}"
+      DB_USER="${db_user}"
+      DB_PASSWORD="${db_password}"
+      WP_ADMIN_USER="${wp_admin_user}"
+      WP_ADMIN_PASSWORD="${wp_admin_password}"
+      WP_ADMIN_EMAIL="${wp_admin_email}"
+      LETSENCRYPT_EMAIL="${letsencrypt_email}"
+
+      echo "Starting WordPress setup..."
+
+      # Wait for services to be ready
+      sleep 10
+
+      # Secure MySQL installation
+      mysql -e "DELETE FROM mysql.user WHERE User='';"
+      mysql -e "DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');"
+      mysql -e "DROP DATABASE IF EXISTS test;"
+      mysql -e "DELETE FROM mysql.db WHERE Db='test' OR Db='test\\_%';"
+      mysql -e "FLUSH PRIVILEGES;"
+
+      # Create WordPress database and user
+      mysql -e "CREATE DATABASE IF NOT EXISTS $DB_NAME DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+      mysql -e "CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASSWORD';"
+      mysql -e "GRANT ALL PRIVILEGES ON $DB_NAME.* TO '$DB_USER'@'localhost';"
+      mysql -e "FLUSH PRIVILEGES;"
+
+      # Download and install WordPress
+      cd /var/www
+      wget -q https://wordpress.org/latest.tar.gz
+      tar -xzf latest.tar.gz
+      rm latest.tar.gz
+      chown -R www-data:www-data /var/www/wordpress
+
+      # Configure WordPress
+      cd /var/www/wordpress
+      cp wp-config-sample.php wp-config.php
+
+      # Generate WordPress salts
+      SALTS=$(curl -s https://api.wordpress.org/secret-key/1.1/salt/)
+
+      # Configure wp-config.php
+      sed -i "s/database_name_here/$DB_NAME/" wp-config.php
+      sed -i "s/username_here/$DB_USER/" wp-config.php
+      sed -i "s/password_here/$DB_PASSWORD/" wp-config.php
+
+      # Replace salts
+      sed -i "/AUTH_KEY/,/NONCE_SALT/d" wp-config.php
+      sed -i "/@-/a $SALTS" wp-config.php
+
+      # Add additional security configurations
+      cat >> wp-config.php << 'EOF'
+
+      /* Security settings */
+      define('DISALLOW_FILE_EDIT', true);
+      define('FORCE_SSL_ADMIN', true);
+      define('WP_AUTO_UPDATE_CORE', true);
+
+      /* Performance settings */
+      define('WP_CACHE', true);
+      define('COMPRESS_CSS', true);
+      define('COMPRESS_SCRIPTS', true);
+      define('CONCATENATE_SCRIPTS', true);
+      define('ENFORCE_GZIP', true);
+
+      /* Disable XML-RPC if not needed */
+      add_filter('xmlrpc_enabled', '__return_false');
+      EOF
+
+      # Configure Nginx
+      cat > /etc/nginx/sites-available/wordpress << 'NGINXEOF'
+      server {
+          listen 80;
+          listen [::]:80;
+          server_name devopsgurus.cloud www.devopsgurus.cloud;
+          root /var/www/wordpress;
+          index index.php index.html;
+
+          client_max_body_size 100M;
+
+          # Security headers
+          add_header X-Frame-Options "SAMEORIGIN" always;
+          add_header X-Content-Type-Options "nosniff" always;
+          add_header X-XSS-Protection "1; mode=block" always;
+          add_header Referrer-Policy "no-referrer-when-downgrade" always;
+
+          # Logging
+          access_log /var/log/nginx/wordpress-access.log;
+          error_log /var/log/nginx/wordpress-error.log;
+
+          location / {
+              try_files $uri $uri/ /index.php?$args;
+          }
+
+          location ~ \.php$ {
+              include snippets/fastcgi-php.conf;
+              fastcgi_pass unix:/var/run/php/php8.1-fpm.sock;
+              fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+              include fastcgi_params;
+              fastcgi_buffer_size 128k;
+              fastcgi_buffers 256 16k;
+              fastcgi_busy_buffers_size 256k;
+              fastcgi_temp_file_write_size 256k;
+          }
+
+          location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg|woff|woff2|ttf|eot)$ {
+              expires max;
+              log_not_found off;
+              access_log off;
+          }
+
+          location = /favicon.ico {
+              log_not_found off;
+              access_log off;
+          }
+
+          location = /robots.txt {
+              allow all;
+              log_not_found off;
+              access_log off;
+          }
+
+          location ~ /\.ht {
+              deny all;
+          }
+
+          location ~ /\.git {
+              deny all;
+          }
+
+          location ~* /(?:uploads|files)/.*\.php$ {
+              deny all;
+          }
+      }
+      NGINXEOF
+
+      # Enable site
+      ln -sf /etc/nginx/sites-available/wordpress /etc/nginx/sites-enabled/
+      rm -f /etc/nginx/sites-enabled/default
+
+      # Test and reload Nginx
+      nginx -t && systemctl reload nginx
+
+      # Configure PHP-FPM for better performance
+      sed -i 's/upload_max_filesize = .*/upload_max_filesize = 100M/' /etc/php/8.1/fpm/php.ini
+      sed -i 's/post_max_size = .*/post_max_size = 100M/' /etc/php/8.1/fpm/php.ini
+      sed -i 's/memory_limit = .*/memory_limit = 256M/' /etc/php/8.1/fpm/php.ini
+      sed -i 's/max_execution_time = .*/max_execution_time = 300/' /etc/php/8.1/fpm/php.ini
+      sed -i 's/max_input_time = .*/max_input_time = 300/' /etc/php/8.1/fpm/php.ini
+
+      systemctl restart php8.1-fpm
+
+      # Wait for server to be accessible
+      sleep 5
+
+      # Install WP-CLI
+      curl -O https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+      chmod +x wp-cli.phar
+      mv wp-cli.phar /usr/local/bin/wp
+
+      # Install WordPress via WP-CLI
+      cd /var/www/wordpress
+      sudo -u www-data wp core install \
+        --url="http://$DOMAIN" \
+        --title="DevOps Gurus - Technical Blog" \
+        --admin_user="$WP_ADMIN_USER" \
+        --admin_password="$WP_ADMIN_PASSWORD" \
+        --admin_email="$WP_ADMIN_EMAIL" \
+        --skip-email
+
+      # Install essential plugins
+      sudo -u www-data wp plugin install --activate wordfence
+      sudo -u www-data wp plugin install --activate wp-super-cache
+      sudo -u www-data wp plugin install --activate wordpress-seo
+      sudo -u www-data wp plugin install --activate akismet
+      sudo -u www-data wp plugin install --activate contact-form-7
+      sudo -u www-data wp plugin install --activate jetpack
+
+      # Install a nice theme
+      sudo -u www-data wp theme install --activate astra
+
+      # Configure permalinks
+      sudo -u www-data wp rewrite structure '/%postname%/' --hard
+
+      echo "WordPress installation completed!"
+
+      # Setup SSL with Let's Encrypt (after DNS is configured)
+      echo "Waiting 30 seconds before attempting SSL certificate..."
+      sleep 30
+
+      if certbot --nginx --non-interactive --agree-tos --email $LETSENCRYPT_EMAIL \
+         -d $DOMAIN -d www.$DOMAIN --redirect; then
+          echo "SSL certificate installed successfully!"
+
+          # Update WordPress URL to HTTPS
+          sudo -u www-data wp option update home "https://$DOMAIN"
+          sudo -u www-data wp option update siteurl "https://$DOMAIN"
+      else
+          echo "SSL certificate installation failed. You can run it manually later with:"
+          echo "certbot --nginx -d $DOMAIN -d www.$DOMAIN"
+      fi
+
+      # Setup automatic SSL renewal
+      systemctl enable certbot.timer
+      systemctl start certbot.timer
+
+  - path: /root/setup-security.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -e
+
+      echo "Configuring security settings..."
+
+      # Configure UFW firewall
+      ufw --force reset
+      ufw default deny incoming
+      ufw default allow outgoing
+      ufw allow 22/tcp
+      ufw allow 80/tcp
+      ufw allow 443/tcp
+      ufw --force enable
+
+      # Configure fail2ban
+      cat > /etc/fail2ban/jail.local << 'EOF'
+      [DEFAULT]
+      bantime = 3600
+      findtime = 600
+      maxretry = 5
+
+      [sshd]
+      enabled = true
+      port = ssh
+      logpath = %(sshd_log)s
+      backend = %(sshd_backend)s
+
+      [nginx-http-auth]
+      enabled = true
+
+      [nginx-noscript]
+      enabled = true
+
+      [nginx-badbots]
+      enabled = true
+
+      [nginx-noproxy]
+      enabled = true
+      EOF
+
+      systemctl enable fail2ban
+      systemctl restart fail2ban
+
+      # Harden SSH
+      sed -i 's/#PermitRootLogin yes/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
+      sed -i 's/#PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config
+      sed -i 's/X11Forwarding yes/X11Forwarding no/' /etc/ssh/sshd_config
+      sed -i 's/#MaxAuthTries 6/MaxAuthTries 3/' /etc/ssh/sshd_config
+
+      systemctl restart sshd
+
+      # Enable unattended security updates
+      cat > /etc/apt/apt.conf.d/50unattended-upgrades << 'EOF'
+      Unattended-Upgrade::Allowed-Origins {
+          "$${distro_id}:$${distro_codename}-security";
+      };
+      Unattended-Upgrade::AutoFixInterruptedDpkg "true";
+      Unattended-Upgrade::MinimalSteps "true";
+      Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+      Unattended-Upgrade::Remove-Unused-Dependencies "true";
+      Unattended-Upgrade::Automatic-Reboot "true";
+      Unattended-Upgrade::Automatic-Reboot-Time "03:00";
+      EOF
+
+      cat > /etc/apt/apt.conf.d/20auto-upgrades << 'EOF'
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+      APT::Periodic::AutocleanInterval "7";
+      EOF
+
+      echo "Security configuration completed!"
+
+  - path: /root/setup-backup.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+
+      BACKUP_DIR="/var/backups/wordpress"
+      DB_NAME="${db_name}"
+      DB_USER="${db_user}"
+      DB_PASSWORD="${db_password}"
+
+      mkdir -p $BACKUP_DIR
+
+      # Backup WordPress files
+      tar -czf $BACKUP_DIR/wordpress-files-$(date +%Y%m%d-%H%M%S).tar.gz /var/www/wordpress
+
+      # Backup database
+      mysqldump -u $DB_USER -p$DB_PASSWORD $DB_NAME | gzip > $BACKUP_DIR/wordpress-db-$(date +%Y%m%d-%H%M%S).sql.gz
+
+      # Keep only last 7 days of backups
+      find $BACKUP_DIR -name "wordpress-*" -mtime +7 -delete
+
+      echo "Backup completed: $(date)"
+
+  - path: /etc/cron.d/wordpress-backup
+    permissions: '0644'
+    content: |
+      # Daily WordPress backup at 2 AM
+      0 2 * * * root /root/setup-backup.sh >> /var/log/wordpress-backup.log 2>&1
+
+  - path: /root/post-install-info.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+
+      echo "=========================================="
+      echo "WordPress Installation Complete!"
+      echo "=========================================="
+      echo ""
+      echo "Server IP: $(curl -4 -s https://ifconfig.me)"
+      echo ""
+      echo "IMPORTANT: Configure your DNS records:"
+      echo "  A record: devopsgurus.cloud -> $(curl -4 -s https://ifconfig.me)"
+      echo "  CNAME record: www.devopsgurus.cloud -> devopsgurus.cloud"
+      echo ""
+      echo "After DNS propagation, your blog will be available at:"
+      echo "  Website: https://devopsgurus.cloud"
+      echo "  Admin: https://devopsgurus.cloud/wp-admin"
+      echo ""
+      echo "Admin credentials:"
+      echo "  Username: ${wp_admin_user}"
+      echo "  Password: [stored securely]"
+      echo ""
+      echo "Database credentials:"
+      echo "  Database: ${db_name}"
+      echo "  User: ${db_user}"
+      echo "  Password: [stored securely]"
+      echo ""
+      echo "Security features enabled:"
+      echo "  ✓ UFW Firewall"
+      echo "  ✓ Fail2ban"
+      echo "  ✓ SSH hardening"
+      echo "  ✓ SSL/TLS (Let's Encrypt)"
+      echo "  ✓ Automatic security updates"
+      echo "  ✓ Daily backups"
+      echo ""
+      echo "Installed plugins:"
+      echo "  ✓ Wordfence Security"
+      echo "  ✓ WP Super Cache"
+      echo "  ✓ Yoast SEO"
+      echo "  ✓ Akismet Anti-Spam"
+      echo "  ✓ Contact Form 7"
+      echo "  ✓ Jetpack"
+      echo ""
+      echo "=========================================="
+
+runcmd:
+  - systemctl enable nginx
+  - systemctl enable mariadb
+  - systemctl enable php8.1-fpm
+  - systemctl start nginx
+  - systemctl start mariadb
+  - systemctl start php8.1-fpm
+  - /root/setup-security.sh
+  - /root/setup-wordpress.sh
+  - /root/post-install-info.sh > /root/installation-info.txt
+  - echo "Installation log saved to /root/installation-info.txt"
+
+final_message: "WordPress blog server is ready! Check /root/installation-info.txt for details."
