@@ -1,5 +1,25 @@
 .PHONY: help init plan apply destroy output ssh logs backup status
 
+# Helper function to get server IP from Terraform output
+GET_SERVER_IP = $(shell terraform output -raw server_ip 2>/dev/null)
+
+# Helper function to check if server IP is available
+define check-server-ip
+	@if [ -z "$(GET_SERVER_IP)" ]; then \
+		echo "Error: Could not get server IP. Has infrastructure been deployed?"; \
+		exit 1; \
+	fi
+endef
+
+# Helper function to execute commands on the server
+# Usage: $(call run-on-server,description,command)
+define run-on-server
+	$(check-server-ip)
+	@SERVER_IP="$(GET_SERVER_IP)"; \
+	echo "$(1) $$SERVER_IP..."; \
+	ssh root@$$SERVER_IP "$(2)"
+endef
+
 help: ## Show this help message
 	@echo 'Usage: make [target]'
 	@echo ''
@@ -22,44 +42,18 @@ output: ## Show Terraform outputs
 	terraform output
 
 ssh: ## SSH into the WordPress server
-	@SERVER_IP=$$(terraform output -raw server_ip 2>/dev/null); \
-	if [ -n "$$SERVER_IP" ]; then \
-		echo "Connecting to $$SERVER_IP..."; \
-		ssh root@$$SERVER_IP; \
-	else \
-		echo "Error: Could not get server IP. Has infrastructure been deployed?"; \
-		exit 1; \
-	fi
+	$(check-server-ip)
+	@echo "Connecting to $(GET_SERVER_IP)..."
+	@ssh root@$(GET_SERVER_IP)
 
 logs: ## View installation logs on the server
-	@SERVER_IP=$$(terraform output -raw server_ip 2>/dev/null); \
-	if [ -n "$$SERVER_IP" ]; then \
-		echo "Fetching logs from $$SERVER_IP..."; \
-		ssh root@$$SERVER_IP "cat /root/installation-info.txt"; \
-	else \
-		echo "Error: Could not get server IP. Has infrastructure been deployed?"; \
-		exit 1; \
-	fi
+	$(call run-on-server,Fetching logs from,cat /root/installation-info.txt)
 
 backup: ## Trigger manual backup on the server
-	@SERVER_IP=$$(terraform output -raw server_ip 2>/dev/null); \
-	if [ -n "$$SERVER_IP" ]; then \
-		echo "Running backup on $$SERVER_IP..."; \
-		ssh root@$$SERVER_IP "/root/setup-backup.sh"; \
-	else \
-		echo "Error: Could not get server IP. Has infrastructure been deployed?"; \
-		exit 1; \
-	fi
+	$(call run-on-server,Running backup on,/root/setup-backup.sh)
 
 status: ## Check services status on the server
-	@SERVER_IP=$$(terraform output -raw server_ip 2>/dev/null); \
-	if [ -n "$$SERVER_IP" ]; then \
-		echo "Checking services on $$SERVER_IP..."; \
-		ssh root@$$SERVER_IP "systemctl status nginx mariadb php8.1-fpm --no-pager"; \
-	else \
-		echo "Error: Could not get server IP. Has infrastructure been deployed?"; \
-		exit 1; \
-	fi
+	$(call run-on-server,Checking services on,systemctl status nginx mariadb php8.1-fpm --no-pager)
 
 validate: ## Validate Terraform configuration
 	terraform validate
@@ -78,11 +72,4 @@ check-dns: ## Check DNS configuration
 	@dig +short www.devopsgurus.cloud CNAME
 
 update-wordpress: ## Update WordPress core and plugins
-	@SERVER_IP=$$(terraform output -raw server_ip 2>/dev/null); \
-	if [ -n "$$SERVER_IP" ]; then \
-		echo "Updating WordPress on $$SERVER_IP..."; \
-		ssh root@$$SERVER_IP "cd /var/www/wordpress && sudo -u www-data wp core update && sudo -u www-data wp plugin update --all && sudo -u www-data wp theme update --all"; \
-	else \
-		echo "Error: Could not get server IP. Has infrastructure been deployed?"; \
-		exit 1; \
-	fi
+	$(call run-on-server,Updating WordPress on,cd /var/www/wordpress && sudo -u www-data wp core update && sudo -u www-data wp plugin update --all && sudo -u www-data wp theme update --all)
